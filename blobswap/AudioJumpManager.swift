@@ -50,6 +50,10 @@ final class AudioJumpManager: ObservableObject {
     @Published private(set) var keychainGroup: String?
     @Published private(set) var isOtherAudioPlaying: Bool = false
 
+    /// Plan B: True while instant redirect is in flight so UI shows a minimal blank transition instead of flashing the full hotd0g list.
+    @Published private(set) var isRedirecting: Bool = false
+    @Published private(set) var redirectingTargetName: String = ""
+
     private var lastRedirectTime: Date = .distantPast
     private let redirectCooldown: TimeInterval = 3.0
 
@@ -65,6 +69,12 @@ final class AudioJumpManager: ObservableObject {
         detectSharedChannels()
         loadCustomApps()
         refresh()
+
+        // Pre-arm minimal transition overlay on cold launch if audio is already playing
+        if shouldAutoRedirectNow(checkingCooldown: false) != nil {
+            isRedirecting = true
+            redirectingTargetName = (currentApp ?? allQuickJumpApps.first)?.name ?? ""
+        }
     }
 
     var allQuickJumpApps: [AudioAppRecord] {
@@ -92,29 +102,50 @@ final class AudioJumpManager: ObservableObject {
         return parts.isEmpty ? "未检测到共享通道（请使用自签证书签名）" : parts.joined(separator: " | ")
     }
 
-    func handleBecomeActive() {
-        refresh()
-
-        guard autoJumpEnabled else { return }
+    private func shouldAutoRedirectNow(checkingCooldown: Bool) -> AudioAppRecord? {
+        guard autoJumpEnabled else { return nil }
 
         let now = Date()
-        // 3 秒内连续打开两次 blobswap 则留在本界面，防止听歌时无法使用 blobswap
-        if now.timeIntervalSince(lastRedirectTime) < redirectCooldown {
-            return
+        if checkingCooldown && now.timeIntervalSince(lastRedirectTime) < redirectCooldown {
+            return nil
         }
 
         guard let target = currentApp ?? allQuickJumpApps.first else {
-            return
+            return nil
         }
 
         let playing = AVAudioSession.sharedInstance().isOtherAudioPlaying
         isOtherAudioPlaying = playing
 
-        let isRecentEnough = (now.timeIntervalSince1970 - target.ts) < 1800 // 30 min
+        let isRecentEnough = (now.timeIntervalSince1970 - target.ts) < 1800
         if playing || (jumpWhenPaused && (target.ts == 0 || isRecentEnough)) {
-            lastRedirectTime = now
-            openApp(target)
+            return target
         }
+        return nil
+    }
+
+    /// Called as early as possible (didFinishLaunching / willEnterForeground / didBecomeActive)
+    func handleForegroundTransition() {
+        refresh()
+
+        guard let target = shouldAutoRedirectNow(checkingCooldown: true) else {
+            isRedirecting = false
+            return
+        }
+
+        lastRedirectTime = Date()
+        isRedirecting = true
+        redirectingTargetName = target.name
+        openApp(target)
+
+        // Failsafe: if openURL didn't leave the app within 0.8s, reveal normal UI
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.isRedirecting = false
+        }
+    }
+
+    func handleDidEnterBackground() {
+        isRedirecting = false
     }
 
     func refresh() {
