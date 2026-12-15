@@ -1,0 +1,65 @@
+name: Build hotd0g IPA & AudioJumpHelper Dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Compile AudioJumpHelper.dylib (arm64)
+        run: |
+          mkdir -p dist
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -Os \
+            -miphoneos-version-min=15.0 \
+            -framework Foundation \
+            -framework UIKit \
+            -framework MediaPlayer \
+            -framework AVFoundation \
+            -framework Security \
+            -install_name @rpath/AudioJumpHelper.dylib \
+            -o dist/AudioJumpHelper.dylib \
+            dylib/AudioJumpHelper.m
+          file dist/AudioJumpHelper.dylib
+
+      - name: Build unsigned hotd0g.app
+        run: |
+          xcodebuild \
+            -project blobswap.xcodeproj \
+            -target blobswap \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build_out" \
+            build
+
+      - name: Package hotd0g-unsigned.ipa
+        run: |
+          mkdir -p Payload dist
+          cp -R build_out/hotd0g.app Payload/hotd0g.app
+          zip -qry dist/hotd0g-unsigned.ipa Payload
+          ls -lh dist/
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blobswap-audiojump-artifacts
+          path: |
+            dist/hotd0g-unsigned.ipa
+            dist/AudioJumpHelper.dylib

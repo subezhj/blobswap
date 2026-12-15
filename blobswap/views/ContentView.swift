@@ -10,8 +10,12 @@ import UIKit
 
 struct ContentView: View {
     @AppStorage("token") private var token = ""
+    @ObservedObject private var jumpManager = AudioJumpManager.shared
 
     @State private var showConfirm = false
+    @State private var showAddScheme = false
+    @State private var newAppName = ""
+    @State private var newAppScheme = ""
     @State private var isRunning = false
     @State private var activationState: ActivationState = .idle
 
@@ -24,6 +28,93 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Toggle("播放音频时自动秒跳", isOn: $jumpManager.autoJumpEnabled)
+                    Toggle("暂停时也自动跳回最近应用", isOn: $jumpManager.jumpWhenPaused)
+
+                    if let current = jumpManager.currentApp {
+                        Button {
+                            jumpManager.openApp(current)
+                        } label: {
+                            HStack {
+                                Image(systemName: jumpManager.isOtherAudioPlaying ? "waveform.circle.fill" : "play.circle.fill")
+                                    .foregroundStyle(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("立即跳回：\(current.name)")
+                                        .font(.headline)
+                                    Text(current.scheme)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.up.right")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if !jumpManager.allQuickJumpApps.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(jumpManager.allQuickJumpApps) { app in
+                                    Button {
+                                        jumpManager.openApp(app)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "music.note")
+                                            Text(app.name)
+                                        }
+                                        .font(.subheadline)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(Color.accentColor.opacity(0.14))
+                                        .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Text(app.scheme)
+                                        if app.bundleId == "custom" {
+                                            Button("删除自定义项", role: .destructive) {
+                                                jumpManager.removeCustomApp(app)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    } else {
+                        Text("尚未检测到注入 dylib 的音频应用，可播放音频后自动识别，或手动添加 Scheme。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        Button {
+                            jumpManager.refresh()
+                        } label: {
+                            Label("刷新状态", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+
+                        Spacer()
+
+                        Button {
+                            newAppName = ""
+                            newAppScheme = ""
+                            showAddScheme = true
+                        } label: {
+                            Label("添加 Scheme", systemImage: "plus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .font(.footnote)
+                } header: {
+                    Label("Audio Quick Jump", systemImage: "waveform.and.magnifyingglass")
+                } footer: {
+                    Text("\(jumpManager.channelSummary)\n提示：3 秒内连续打开两次本应用会停留在当前界面。")
+                }
+
                 Section {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 10) {
@@ -120,6 +211,16 @@ struct ContentView: View {
                 Button("Cancel", role: .cancel) { }
             } message: {
                 Text("Confirm that you want to clear your sandbox token")
+            }
+            .alert("手动添加音频 App", isPresented: $showAddScheme) {
+                TextField("名称（如 Spotify）", text: $newAppName)
+                TextField("URL Scheme（如 spotify://）", text: $newAppScheme)
+                Button("添加") {
+                    jumpManager.addCustomApp(name: newAppName, rawScheme: newAppScheme)
+                }
+                Button("取消", role: .cancel) { }
+            } message: {
+                Text("用于尚未注入 AudioJumpHelper.dylib 的音频应用。")
             }
         }
     }
