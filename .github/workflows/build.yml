@@ -30,7 +30,7 @@ jobs:
             -framework MediaPlayer \
             -framework AVFoundation \
             -framework Security \
-            -install_name @rpath/AudioJumpHelper.dylib \
+            -install_name @executable_path/Frameworks/AudioJumpHelper.dylib \
             -o dist/AudioJumpHelper.dylib \
             dylib/AudioJumpHelper.m
           file dist/AudioJumpHelper.dylib
