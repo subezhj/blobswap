@@ -235,9 +235,19 @@ final class AudioJumpManager: ObservableObject {
     // MARK: - Storage Readers
 
     private func readPayloadFromAppGroup() -> AudioJumpPayload? {
-        guard let appGroupID,
-              let defaults = UserDefaults(suiteName: appGroupID)
-        else {
+        guard let appGroupID else { return nil }
+
+        // 1. Direct JSON file in App Group container (zero cfprefsd overhead)
+        if let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
+            let fileURL = containerURL.appendingPathComponent("audiojump.json")
+            if let fileData = try? Data(contentsOf: fileURL),
+               let decoded = try? JSONDecoder().decode(AudioJumpPayload.self, from: fileData) {
+                return decoded
+            }
+        }
+
+        // 2. Legacy fallback: UserDefaults(suiteName:)
+        guard let defaults = UserDefaults(suiteName: appGroupID) else {
             return nil
         }
 

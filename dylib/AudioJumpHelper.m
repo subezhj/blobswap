@@ -1,7 +1,7 @@
 //
 //  AudioJumpHelper.m
-//  Lightweight, zero-heating, crash-safe universal dylib for self-signed iOS audio apps.
-//  Reports active audio app to blobswap (hotd0g) via App Group (preferred) or Keychain Sharing.
+//  Ultra-lightweight O(1) event-gated universal dylib for self-signed iOS audio apps.
+//  Writes ONCE per playback session to App Group file (zero cfprefsd/securityd spam).
 //
 
 #import <Foundation/Foundation.h>
@@ -10,23 +10,23 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Security/Security.h>
 #import <objc/runtime.h>
+#import <stdatomic.h>
 
-static NSString *const kAJStorageKey = @"com.blobswap.audiojump.state";
+static NSString *const kAJFileName = @"audiojump.json";
 static NSString *const kAJKeychainService = @"com.blobswap.audiojump";
 static NSString *const kAJKeychainAccount = @"state";
 static const NSUInteger kAJMaxRecentCount = 8;
 
-static NSString *gAppGroupID = nil;
+static NSURL *gSharedFileURL = nil;
 static NSString *gKeychainGroup = nil;
 static NSString *gCurrentScheme = nil;
 static NSString *gCurrentAppName = nil;
 static NSString *gCurrentBundleID = nil;
 static dispatch_queue_t gReportQueue = nil;
 
-// Deduplication state (accessed only on gReportQueue)
-static NSString *gLastTrackSignature = nil;
-static NSTimeInterval gLastWriteTime = 0;
-static BOOL gNeedsReassertOnNextPlayback = YES;
+// Lock-free hot-path gates: 0 allocations, 0 ObjC calls, 0 I/O during playback ticks
+static atomic_int gNeedsReport = 1;
+static atomic_int gLastPlaybackState = -1;
 static BOOL gHooksInstalled = NO;
 
 #pragma mark - Provisioning Profile Parsing
@@ -69,34 +69,40 @@ static void AJInitSharedChannels(void) {
     NSDictionary *entitlements = AJReadProvisioningEntitlements();
     if (!entitlements) return;
 
-    // 1. Concrete App Group (preferred: lightweight, zero securityd overhead)
+    // 1. Verify actual accessible App Group container (avoids cfprefsd spam if entitlement is missing)
     id appGroups = entitlements[@"com.apple.security.application-groups"];
     if ([appGroups isKindOfClass:[NSArray class]]) {
+        NSFileManager *fm = [NSFileManager defaultManager];
         for (id item in (NSArray *)appGroups) {
             if ([item isKindOfClass:[NSString class]]) {
                 NSString *group = (NSString *)item;
                 if (group.length > 0 && [group rangeOfString:@"*"].location == NSNotFound) {
-                    gAppGroupID = [group copy];
-                    break;
+                    NSURL *container = [fm containerURLForSecurityApplicationGroupIdentifier:group];
+                    if (container != nil) {
+                        gSharedFileURL = [container URLByAppendingPathComponent:kAJFileName];
+                        break;
+                    }
                 }
             }
         }
     }
 
-    // 2. Keychain Access Group (fallback only if no concrete App Group)
-    id keychainGroups = entitlements[@"keychain-access-groups"];
-    if ([keychainGroups isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)keychainGroups) {
-            if ([item isKindOfClass:[NSString class]]) {
-                NSString *group = (NSString *)item;
-                if (group.length == 0) continue;
-                if ([group hasSuffix:@".*"]) {
-                    NSString *prefix = [group substringToIndex:group.length - 1];
-                    gKeychainGroup = [[prefix stringByAppendingString:@"audiojump.shared"] copy];
-                } else {
-                    gKeychainGroup = [group copy];
+    // 2. Keychain Access Group fallback (only used if no accessible App Group container)
+    if (!gSharedFileURL) {
+        id keychainGroups = entitlements[@"keychain-access-groups"];
+        if ([keychainGroups isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)keychainGroups) {
+                if ([item isKindOfClass:[NSString class]]) {
+                    NSString *group = (NSString *)item;
+                    if (group.length == 0) continue;
+                    if ([group hasSuffix:@".*"]) {
+                        NSString *prefix = [group substringToIndex:group.length - 1];
+                        gKeychainGroup = [[prefix stringByAppendingString:@"audiojump.shared"] copy];
+                    } else {
+                        gKeychainGroup = [group copy];
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
@@ -172,123 +178,71 @@ static void AJInitAppMetadata(void) {
     gCurrentScheme = AJFormatSchemeURL(chosen);
 }
 
-#pragma mark - Shared Storage (Low-Power: App Group preferred, Keychain fallback)
+#pragma mark - Storage (Direct File in App Group Container or Keychain Fallback)
 
-static NSData *AJReadFromAppGroup(void) {
-    if (gAppGroupID.length == 0) return nil;
-    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:gAppGroupID];
-    id value = [defaults objectForKey:kAJStorageKey];
-    if ([value isKindOfClass:[NSData class]]) return (NSData *)value;
-    if ([value isKindOfClass:[NSString class]]) return [(NSString *)value dataUsingEncoding:NSUTF8StringEncoding];
-    return nil;
-}
-
-static BOOL AJWriteToAppGroup(NSData *jsonData) {
-    if (gAppGroupID.length == 0 || jsonData.length == 0) return NO;
-    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:gAppGroupID];
-    if (!defaults) return NO;
-    [defaults setObject:jsonData forKey:kAJStorageKey];
-    // Note: Do NOT call [defaults synchronize] - avoids forced disk flush / heating
-    return YES;
-}
-
-static NSData *AJReadFromKeychain(void) {
-    if (gKeychainGroup.length == 0) return nil;
-
-    NSDictionary *query = @{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: kAJKeychainService,
-        (__bridge id)kSecAttrAccount: kAJKeychainAccount,
-        (__bridge id)kSecAttrAccessGroup: gKeychainGroup,
-        (__bridge id)kSecReturnData: @YES,
-        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
-    };
-
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-    if (status == errSecSuccess && result != NULL) {
-        return (__bridge_transfer NSData *)result;
+static NSData *AJReadExistingData(void) {
+    if (gSharedFileURL) {
+        return [NSData dataWithContentsOfURL:gSharedFileURL];
+    }
+    if (gKeychainGroup.length > 0) {
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kAJKeychainService,
+            (__bridge id)kSecAttrAccount: kAJKeychainAccount,
+            (__bridge id)kSecAttrAccessGroup: gKeychainGroup,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status == errSecSuccess && result != NULL) {
+            return (__bridge_transfer NSData *)result;
+        }
     }
     return nil;
 }
 
-static void AJWriteToKeychain(NSData *jsonData) {
-    if (gKeychainGroup.length == 0 || jsonData.length == 0) return;
+static void AJWriteData(NSData *jsonData) {
+    if (jsonData.length == 0) return;
 
-    NSDictionary *baseQuery = @{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: kAJKeychainService,
-        (__bridge id)kSecAttrAccount: kAJKeychainAccount,
-        (__bridge id)kSecAttrAccessGroup: gKeychainGroup
-    };
+    if (gSharedFileURL) {
+        [jsonData writeToURL:gSharedFileURL atomically:YES];
+        return;
+    }
 
-    NSDictionary *updateAttrs = @{
-        (__bridge id)kSecValueData: jsonData,
-        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock
-    };
-
-    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)baseQuery, (__bridge CFDictionaryRef)updateAttrs);
-    if (status == errSecItemNotFound) {
-        NSMutableDictionary *addQuery = [baseQuery mutableCopy];
-        [addQuery addEntriesFromDictionary:updateAttrs];
-        SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+    if (gKeychainGroup.length > 0) {
+        NSDictionary *baseQuery = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kAJKeychainService,
+            (__bridge id)kSecAttrAccount: kAJKeychainAccount,
+            (__bridge id)kSecAttrAccessGroup: gKeychainGroup
+        };
+        NSDictionary *updateAttrs = @{
+            (__bridge id)kSecValueData: jsonData,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock
+        };
+        OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)baseQuery, (__bridge CFDictionaryRef)updateAttrs);
+        if (status == errSecItemNotFound) {
+            NSMutableDictionary *addQuery = [baseQuery mutableCopy];
+            [addQuery addEntriesFromDictionary:updateAttrs];
+            SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+        }
     }
 }
 
-static NSDictionary *AJLoadExistingState(void) {
-    NSData *data = AJReadFromAppGroup();
-    if (!data) {
-        data = AJReadFromKeychain();
-    }
-    if (!data) return nil;
-
-    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
-}
-
-/// Event-driven write: avoids repeated writes during per-second playback timer ticks.
-static void AJReportPlaybackIfNeeded(NSString *trackSignature, BOOL forceReassert) {
+static void AJScheduleWrite(void) {
     if (gCurrentScheme.length == 0 || !gReportQueue) return;
 
-    NSString *sigCopy = [trackSignature copy];
     dispatch_async(gReportQueue, ^{
         @try {
             NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-            BOOL trackChanged = (sigCopy.length > 0 && ![sigCopy isEqualToString:gLastTrackSignature]);
 
-            // Only write when:
-            // 1. First playback or after foreground/interruption (gNeedsReassertOnNextPlayback)
-            // 2. Explicit playback state transition to Playing (forceReassert)
-            // 3. Track title actually changed (trackChanged)
-            // Otherwise, completely skip I/O so playback timer ticks cost ~0% CPU!
-            if (!gNeedsReassertOnNextPlayback && !forceReassert && !trackChanged) {
-                return;
-            }
-
-            // Still guard against rapid burst calls within 1.5s unless track changed
-            if (!trackChanged && (now - gLastWriteTime < 1.5)) {
-                return;
-            }
-
-            if (sigCopy.length > 0) {
-                gLastTrackSignature = sigCopy;
-            }
-            gNeedsReassertOnNextPlayback = NO;
-            gLastWriteTime = now;
-
-            NSDictionary *existing = AJLoadExistingState();
-
-            // If we're already the recorded current app and last write was recent (< 120s), skip writing
-            NSDictionary *existingCurrent = existing[@"current"];
-            if ([existingCurrent isKindOfClass:[NSDictionary class]]) {
-                NSString *existingScheme = existingCurrent[@"scheme"];
-                NSNumber *existingTs = existingCurrent[@"ts"];
-                if ([existingScheme isKindOfClass:[NSString class]] &&
-                    [existingScheme.lowercaseString isEqualToString:gCurrentScheme.lowercaseString] &&
-                    [existingTs isKindOfClass:[NSNumber class]] &&
-                    (now - existingTs.doubleValue < 120.0) &&
-                    !forceReassert) {
-                    return;
+            NSDictionary *existing = nil;
+            NSData *raw = AJReadExistingData();
+            if (raw.length > 0) {
+                id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+                if ([obj isKindOfClass:[NSDictionary class]]) {
+                    existing = (NSDictionary *)obj;
                 }
             }
 
@@ -320,33 +274,28 @@ static void AJReportPlaybackIfNeeded(NSString *trackSignature, BOOL forceReasser
             };
 
             NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-            if (jsonData.length == 0) return;
-
-            // Prefer App Group only to avoid waking securityd; fallback to Keychain if no App Group
-            BOOL wroteAppGroup = AJWriteToAppGroup(jsonData);
-            if (!wroteAppGroup) {
-                AJWriteToKeychain(jsonData);
-            }
+            AJWriteData(jsonData);
         } @catch (NSException *e) {
             // Never crash host app
         }
     });
 }
 
-#pragma mark - Safe Method Swizzling (Only MPNowPlayingInfoCenter void methods)
+#pragma mark - Ultra-Low-Overhead Hooks
 
 static void (*orig_setNowPlayingInfo)(id, SEL, NSDictionary *) = NULL;
 static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
     if (orig_setNowPlayingInfo) {
         orig_setNowPlayingInfo(self, _cmd, info);
     }
+    // Fast path: single atomic load (~1ns). Ignores per-second timer & live-lyric updates!
+    if (atomic_load_explicit(&gNeedsReport, memory_order_relaxed) == 0) {
+        return;
+    }
     if (info != nil && info.count > 0) {
-        NSString *title = nil;
-        id rawTitle = info[MPMediaItemPropertyTitle];
-        if ([rawTitle isKindOfClass:[NSString class]]) {
-            title = (NSString *)rawTitle;
+        if (atomic_exchange(&gNeedsReport, 0) == 1) {
+            AJScheduleWrite();
         }
-        AJReportPlaybackIfNeeded(title, NO);
     }
 }
 
@@ -355,14 +304,18 @@ static void hooked_setPlaybackState(id self, SEL _cmd, MPNowPlayingPlaybackState
     if (orig_setPlaybackState) {
         orig_setPlaybackState(self, _cmd, state);
     }
+    int newState = (int)state;
+    int prevState = atomic_load_explicit(&gLastPlaybackState, memory_order_relaxed);
+    if (newState == prevState) {
+        return;
+    }
+    atomic_store_explicit(&gLastPlaybackState, newState, memory_order_relaxed);
+
     if (state == MPNowPlayingPlaybackStatePlaying) {
-        AJReportPlaybackIfNeeded(nil, YES);
+        atomic_store(&gNeedsReport, 0);
+        AJScheduleWrite();
     } else if (state == MPNowPlayingPlaybackStatePaused || state == MPNowPlayingPlaybackStateStopped) {
-        if (gReportQueue) {
-            dispatch_async(gReportQueue, ^{
-                gNeedsReassertOnNextPlayback = YES;
-            });
-        }
+        atomic_store(&gNeedsReport, 1);
     }
 }
 
@@ -370,7 +323,6 @@ static void AJSwizzleSafely(Class cls, SEL sel, IMP replacement, IMP *originalOu
     if (!cls || !originalOut || *originalOut != NULL) return;
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return;
-    // Store original IMP BEFORE replacing to prevent race-condition NULL deref
     IMP orig = method_getImplementation(m);
     if (!orig || orig == replacement) return;
     *originalOut = orig;
@@ -382,7 +334,6 @@ static void AJSetupAfterLaunch(void) {
     gHooksInstalled = YES;
 
     @try {
-        // Never run inside app extensions (.appex)
         if (![[[NSBundle mainBundle] bundlePath] hasSuffix:@".app"]) {
             return;
         }
@@ -391,7 +342,7 @@ static void AJSetupAfterLaunch(void) {
         AJInitSharedChannels();
         AJInitAppMetadata();
 
-        if (gCurrentScheme.length == 0 || (gAppGroupID.length == 0 && gKeychainGroup.length == 0)) {
+        if (gCurrentScheme.length == 0 || (!gSharedFileURL && gKeychainGroup.length == 0)) {
             return;
         }
 
@@ -399,35 +350,26 @@ static void AJSetupAfterLaunch(void) {
         AJSwizzleSafely(mpClass, @selector(setNowPlayingInfo:), (IMP)hooked_setNowPlayingInfo, (IMP *)&orig_setNowPlayingInfo);
         AJSwizzleSafely(mpClass, @selector(setPlaybackState:), (IMP)hooked_setPlaybackState, (IMP *)&orig_setPlaybackState);
 
-        // Mark re-assert on foreground or audio interruption end (zero swizzling, pure notifications)
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:UIApplicationWillEnterForegroundNotification
                         object:nil
                          queue:nil
                     usingBlock:^(NSNotification *note) {
-            if (gReportQueue) {
-                dispatch_async(gReportQueue, ^{
-                    gNeedsReassertOnNextPlayback = YES;
-                });
-            }
+            atomic_store(&gNeedsReport, 1);
         }];
 
         [nc addObserverForName:AVAudioSessionInterruptionNotification
                         object:nil
                          queue:nil
                     usingBlock:^(NSNotification *note) {
-            if (gReportQueue) {
-                dispatch_async(gReportQueue, ^{
-                    gNeedsReassertOnNextPlayback = YES;
-                });
-            }
+            atomic_store(&gNeedsReport, 1);
         }];
     } @catch (NSException *e) {
         // Never crash host app
     }
 }
 
-#pragma mark - Entry Point (Deferred until DidFinishLaunching to prevent startup crashes)
+#pragma mark - Entry Point
 
 __attribute__((constructor))
 static void AJEntry(void) {
